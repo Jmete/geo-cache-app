@@ -1,103 +1,52 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
+import { Search } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import type { GeocacheResult } from "./api/geocache/route";
+import { describeLocation } from "@/lib/location";
 import { Input } from "@/components/ui/input";
 import { ModeToggle } from "@/components/mode-toggle";
-import {
-  Map,
-  MapMarker,
-  MarkerContent,
-  type MapRef,
-} from "@/components/ui/map";
+import { Map, MapMarker, MarkerContent, MarkerLabel } from "@/components/ui/map";
 import { cn } from "@/lib/utils";
-
-interface GeocacheResult {
-  input: {
-    raw: string;
-  };
-  normalizedKey: string;
-  canonical: {
-    countryIso2: string;
-    countryName: string;
-    displayName: string;
-    admin1: string;
-    city: string;
-  };
-  granularity: string;
-  confidence: number;
-  flags: Record<string, unknown>;
-  provider: string;
-  cache: {
-    hit: boolean;
-  };
-  point?: {
-    lat?: number;
-    lon?: number;
-  } | null;
-  bbox?: number[];
-}
 
 export default function Home() {
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<GeocacheResult | null>(null);
+  const [submitted, setSubmitted] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [hasSearched, setHasSearched] = useState(false);
-  const mapRef = useRef<MapRef | null>(null);
-
-  const coordinates = useMemo(() => {
-    if (
-      !result ||
-      typeof result.point?.lon !== "number" ||
-      !Number.isFinite(result.point.lon) ||
-      typeof result.point?.lat !== "number" ||
-      !Number.isFinite(result.point.lat)
-    ) {
-      return null;
-    }
-
-    return [result.point.lon, result.point.lat] as [number, number];
-  }, [result]);
-
-  const showSplitView = hasSearched;
-  const hasCoordinates = Boolean(coordinates);
-  const mapCenter: [number, number] = coordinates ?? [0, 20];
-
-  useEffect(() => {
-    if (!coordinates || !mapRef.current) return;
-    mapRef.current.flyTo({
-      center: coordinates,
-      zoom: 10,
-      duration: 1200,
-      essential: true,
-    });
-  }, [coordinates]);
-
-  useEffect(() => {
-    if (!showSplitView) return;
-    const handle = window.setTimeout(() => {
-      mapRef.current?.resize();
-    }, 750);
-    return () => window.clearTimeout(handle);
-  }, [showSplitView, result]);
+  const pending = useRef<AbortController | null>(null);
+  const retryAt = useRef(0);
+  const location = result && describeLocation(result);
+  const point = result?.point;
+  const showSplitView = Boolean(loading || error || result);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
 
+    if (pending.current) return;
     const trimmedQuery = query.trim();
+    setResult(null);
     if (!trimmedQuery) {
       setError("Please enter a location");
       return;
     }
 
-    setHasSearched(true);
+    if (Date.now() < retryAt.current) {
+      setError("Search limit reached. Please try again later.");
+      return;
+    }
+    const controller = new AbortController();
+    pending.current = controller;
+    setSubmitted(trimmedQuery);
     setLoading(true);
     setError(null);
-    setResult(null);
 
     try {
       const response = await fetch("/api/geocache", {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
         },
@@ -105,29 +54,40 @@ export default function Home() {
       });
 
       const data = await response.json();
+      if (controller.signal.aborted) return;
+      const retry = response.headers.get("Retry-After");
+      if (response.status === 429 && retry) {
+        retryAt.current = Date.now() + Number(retry) * 1000;
+      }
 
       if (!response.ok) {
-        setError(data.error || "Failed to fetch location data");
+        setError(
+          typeof data?.error === "string" ? data.error : "Search unavailable. Try again later."
+        );
         return;
       }
 
       setResult(data);
     } catch {
-      setError("Network error. Please try again.");
+      if (!controller.signal.aborted) setError("Network error. Please try again.");
     } finally {
-      setLoading(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const getStatusText = () => {
     if (loading) return "SEARCHING...";
     if (error) return "ERROR";
-    if (result) return "COMPLETE";
+    if (location) return location.status;
     return "NOMINAL";
   };
 
   const handleResetView = () => {
-    setHasSearched(false);
+    pending.current?.abort();
+    pending.current = null;
     setLoading(false);
     setError(null);
     setResult(null);
@@ -152,7 +112,7 @@ export default function Home() {
         className={cn(
           "relative z-0 flex flex-col px-4 transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]",
           showSplitView
-            ? "h-screen overflow-hidden justify-start pt-6 pb-[52px] md:pt-8 md:pb-[56px]"
+            ? "min-h-dvh md:h-dvh md:overflow-hidden justify-start pt-6 pb-[52px] md:pt-8 md:pb-[56px]"
             : "min-h-screen items-center justify-center py-12"
         )}
       >
@@ -166,7 +126,7 @@ export default function Home() {
             className={cn(
               "gap-6 transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]",
               showSplitView
-                ? "grid h-full min-h-0 grid-cols-1 grid-rows-[auto_minmax(0,1fr)_minmax(0,1fr)] items-stretch md:grid-cols-[minmax(320px,440px)_1fr] md:grid-rows-[auto_minmax(0,1fr)] md:gap-8"
+                ? "grid h-full min-h-0 grid-cols-1 grid-rows-[auto_auto_45dvh] items-stretch md:grid-cols-[minmax(320px,440px)_1fr] md:grid-rows-[auto_minmax(0,1fr)] md:gap-8"
                 : "flex flex-col items-center"
             )}
           >
@@ -203,7 +163,7 @@ export default function Home() {
               className={cn(
                 "flex w-full flex-col gap-6 transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)]",
                 showSplitView
-                  ? "row-start-2 h-full min-h-0 overflow-hidden md:col-start-1 md:row-start-2 md:mx-0 md:translate-x-0 md:items-start"
+                  ? "row-start-2 h-full min-h-0 overflow-hidden md:overflow-y-auto md:col-start-1 md:row-start-2 md:mx-0 md:translate-x-0 md:items-start"
                   : "mx-auto max-w-2xl items-center text-center md:min-w-[40rem]"
               )}
             >
@@ -217,28 +177,40 @@ export default function Home() {
                   <span className="text-xs tracking-widest text-green-700 dark:text-green-700">
                     &gt; LOCATION QUERY
                   </span>
-                  <p className="mt-2 text-[10px] tracking-[0.22em] text-green-700/80 dark:text-green-800">
-                    FORMAT: CITY, REGION, COUNTRY
+                  <p className="mt-2 text-[10px] tracking-wider text-green-700 dark:text-green-500">
+                    CITY OR COUNTRY · ADD REGION AND COUNTRY FOR PRECISION
                   </p>
                 </div>
-                <form onSubmit={handleSubmit}>
+                <form onSubmit={handleSubmit} className="flex gap-2">
                   <Input
                     type="text"
-                    placeholder="ENTER SEARCH QUERY..."
+                    aria-label="Location"
+                    placeholder="E.G. RIYADH"
+                    maxLength={512}
+                    enterKeyHint="search"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     disabled={loading}
-                    className="h-12 rounded-none border border-green-800/50 bg-amber-50 px-4 font-mono text-base uppercase tracking-wider text-green-800 placeholder:text-green-800/40 caret-green-700 transition-all focus:border-green-700 focus:shadow-[0_0_10px_rgba(0,0,0,0.1)] dark:border-green-700 dark:bg-black dark:text-green-500 dark:placeholder:text-green-900 dark:caret-green-500 dark:focus:border-green-500 dark:focus:shadow-[0_0_10px_rgba(34,197,94,0.3),inset_0_0_20px_rgba(34,197,94,0.05)]"
+                    className="h-12 rounded-none border border-green-800/50 bg-amber-50 px-4 font-mono text-base uppercase tracking-wider text-green-800 placeholder:text-green-800/40 caret-green-700 transition-all focus:border-green-700 focus:shadow-[0_0_10px_rgba(0,0,0,0.1)] dark:border-green-700 dark:bg-black dark:text-green-500 dark:placeholder:text-green-700 dark:caret-green-500 dark:focus:border-green-500 dark:focus:shadow-[0_0_10px_rgba(34,197,94,0.3),inset_0_0_20px_rgba(34,197,94,0.05)]"
                   />
+                  <Button
+                    type="submit"
+                    size="icon"
+                    disabled={loading}
+                    aria-label="Search"
+                    className="size-12 rounded-none bg-green-800 text-amber-50 hover:bg-green-700 dark:bg-green-500 dark:text-black dark:hover:bg-green-400"
+                  >
+                    <Search />
+                  </Button>
                 </form>
-                <div className="mt-4 flex justify-between text-xs tracking-widest text-green-700/70 dark:text-green-800">
-                  <span>STATUS: {getStatusText()}</span>
+                <div className="mt-4 flex justify-between text-xs tracking-widest text-green-700/70 dark:text-green-500">
+                  <span role="status">STATUS: {getStatusText()}</span>
                   <span className={loading ? "animate-pulse" : ""}>●</span>
                 </div>
               </div>
 
-              {(loading || error || result) && (
-                <div className="flex w-full flex-1 min-h-0 flex-col overflow-hidden border border-green-800/30 bg-amber-100/50 p-6 dark:border-green-900 dark:bg-black/50">
+              {showSplitView && (
+                <div className="flex w-full min-h-40 max-h-[50dvh] md:max-h-none md:flex-1 flex-col overflow-hidden border border-green-800/30 bg-amber-100/50 p-6 dark:border-green-900 dark:bg-black/50">
                   <div className="mb-4 border-b border-green-800/30 pb-2 dark:border-green-900">
                     <span className="text-xs tracking-widest text-green-700 dark:text-green-700">
                       &gt; OUTPUT
@@ -255,17 +227,64 @@ export default function Home() {
                     )}
 
                     {error && (
-                      <div className="py-4">
+                      <div role="alert" className="py-4">
                         <div className="text-sm tracking-wider text-red-700 dark:text-red-500">
                           ERROR: {error.toUpperCase()}
                         </div>
                       </div>
                     )}
 
-                    {result && !loading && (
-                      <pre className="overflow-x-auto text-xs leading-relaxed text-green-800 dark:text-green-500">
-                        {JSON.stringify(result, null, 2)}
-                      </pre>
+                    {result && location && (
+                      <div className="space-y-3 text-sm text-green-800 dark:text-green-500">
+                        <p className="break-words font-bold">
+                          {location.label
+                            ? `${location.level.toUpperCase()} · ${location.label}`
+                            : "NO MATCH"}
+                        </p>
+                        {submitted !== result.input.raw && (
+                          <p className="text-xs break-words">COUNTRY ADDED · {result.input.raw}</p>
+                        )}
+                        {location.warnings.map((warning) => (
+                          <p key={warning} className="text-amber-800 dark:text-amber-400">
+                            {warning}
+                          </p>
+                        ))}
+                        <pre className="overflow-x-auto text-xs leading-relaxed">
+                          {JSON.stringify(result, null, 2)}
+                        </pre>
+                        <p className="text-xs">
+                          <a className="underline" href="https://www.geonames.org/">
+                            GeoNames
+                          </a>
+                          {" · "}
+                          <a className="underline" href="https://simplemaps.com/data/world-cities">
+                            SimpleMaps
+                          </a>
+                          {" · "}
+                          <a
+                            className="underline"
+                            href="https://creativecommons.org/licenses/by/4.0/"
+                          >
+                            CC BY 4.0
+                          </a>
+                          {result.provider === "geonames-local" && result.bbox && (
+                            <>
+                              {" "}
+                              ·{" "}
+                              <a className="underline" href="https://www.geoboundaries.org/">
+                                geoBoundaries
+                              </a>
+                              {" · "}
+                              <a
+                                className="underline"
+                                href="https://www.openstreetmap.org/copyright"
+                              >
+                                © OpenStreetMap contributors, Wambacher (ODbL)
+                              </a>
+                            </>
+                          )}
+                        </p>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -285,38 +304,35 @@ export default function Home() {
                   <span className="text-xs tracking-widest text-green-700 dark:text-green-700">
                     &gt; MAP VIEW
                   </span>
-                  <span className="text-[10px] tracking-widest text-green-700/60 dark:text-green-800">
-                    {hasCoordinates
-                      ? "LOCKED"
+                  <span className="text-[10px] tracking-widest text-green-700/60 dark:text-green-500">
+                    {point && location
+                      ? location.level.toUpperCase()
                       : loading
                         ? "LOCATING"
                         : result
                           ? "NO COORDINATES"
-                        : "STANDBY"}
+                          : "STANDBY"}
                   </span>
                 </div>
                 <div className="relative flex-1 overflow-hidden">
-                  {showSplitView && (
-                    <Map ref={mapRef} center={mapCenter} zoom={hasCoordinates ? 10 : 1.4}>
-                      {coordinates && (
-                        <MapMarker
-                          longitude={coordinates[0]}
-                          latitude={coordinates[1]}
-                        >
-                          <MarkerContent className="drop-shadow-[0_0_12px_rgba(34,197,94,0.45)]">
-                            <div className="h-4 w-4 rounded-full border border-green-200/60 bg-green-500 shadow-[0_0_10px_rgba(34,197,94,0.6)] dark:border-green-400/70 dark:bg-green-400" />
-                          </MarkerContent>
-                        </MapMarker>
-                      )}
+                  {point && location ? (
+                    <Map center={[point.lon, point.lat]} zoom={location.zoom}>
+                      <MapMarker longitude={point.lon} latitude={point.lat}>
+                        <MarkerContent className="drop-shadow-[0_0_12px_rgba(34,197,94,0.45)]">
+                          <div className="h-4 w-4 rounded-full border border-green-200/60 bg-green-500 dark:bg-green-400" />
+                          <MarkerLabel className="max-w-60 truncate bg-amber-50 px-2 py-1 text-green-800 dark:bg-black dark:text-green-400">
+                            {location.label}
+                          </MarkerLabel>
+                        </MarkerContent>
+                      </MapMarker>
                     </Map>
-                  )}
-                  {!hasCoordinates && (
-                    <div className="absolute inset-0 flex items-center justify-center text-xs tracking-widest text-green-700/70 dark:text-green-800">
+                  ) : (
+                    <div className="absolute inset-0 flex items-center justify-center text-xs tracking-widest text-green-700 dark:text-green-600">
                       {loading
                         ? "ACQUIRING COORDINATES..."
                         : result
                           ? "NO COORDINATES RETURNED"
-                        : "AWAITING COORDINATES"}
+                          : "AWAITING COORDINATES"}
                     </div>
                   )}
                 </div>
@@ -336,7 +352,7 @@ export default function Home() {
           >
             Made by James Mete
           </a>
-          <span className="text-green-700/50 dark:text-green-800/60">|</span>
+          <span className="text-green-700/50 dark:text-green-500/60">|</span>
           <a
             href="https://github.com/Jmete/geo-cache"
             target="_blank"

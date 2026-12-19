@@ -1,200 +1,95 @@
-import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { qualifyQuery } from "./search";
 
-type UnknownRecord = Record<string, unknown>;
+const latitude = z.number().min(-90).max(90);
+const longitude = z.number().min(-180).max(180);
+const name = z.string().trim().min(1);
 
-interface NormalizedGeocacheResponse {
-  input: {
-    raw: string;
-  };
-  normalizedKey: string;
-  canonical: {
-    countryIso2: string;
-    countryName: string;
-    displayName: string;
-    admin1: string;
-    city: string;
-  };
-  granularity: string;
-  confidence: number;
-  flags: Record<string, unknown>;
-  provider: string;
-  cache: {
-    hit: boolean;
-  };
-  point: {
-    lat: number;
-    lon: number;
-  } | null;
-  bbox?: [number, number, number, number];
+// Only forward documented v1 fields. In particular, never proxy error bodies.
+const geocode = z
+  .object({
+    input: z.object({ raw: name }),
+    normalizedKey: name,
+    canonical: z.object({
+      countryIso2: name,
+      countryName: name,
+      displayName: name,
+      admin1: name.optional(),
+      city: name.optional(),
+    }),
+    granularity: z.enum(["city", "region", "country", "multi"]),
+    confidence: z.number().min(0).max(1),
+    flags: z.object({
+      ambiguous: z.boolean().optional(),
+      providerFallback: z.boolean().optional(),
+      adminMismatch: z.boolean().optional(),
+      multiArea: z.boolean().optional(),
+    }),
+    provider: name,
+    cache: z.object({ hit: z.boolean() }),
+    point: z.object({ lat: latitude, lon: longitude }).nullish(),
+    bbox: z.tuple([longitude, latitude, longitude, latitude]).optional(),
+  })
+  .refine(
+    ({ granularity, canonical }) =>
+      (granularity !== "city" || canonical.city) && (granularity !== "region" || canonical.admin1)
+  );
+
+export type GeocacheResult = z.infer<typeof geocode>;
+
+function failure(status: number, error: string, headers?: HeadersInit) {
+  return Response.json({ error }, { status, headers });
 }
 
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function asString(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
-}
-
-function asFiniteNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function hasValidPoint(value: unknown): value is { lat: number; lon: number } {
-  if (!isRecord(value)) return false;
-  return asFiniteNumber(value.lat) !== null && asFiniteNumber(value.lon) !== null;
-}
-
-function selectCandidate(payload: unknown): UnknownRecord | null {
-  if (isRecord(payload)) {
-    return payload;
+export async function POST(request: Request) {
+  const body = await request.json().catch(() => null);
+  const query = typeof body?.query === "string" ? body.query.trim() : "";
+  if (!query || query.length > 512 || !/[^\s,،]/.test(query)) {
+    return failure(400, "Enter a location of 1 to 512 characters.");
   }
 
-  if (!Array.isArray(payload)) {
-    return null;
+  const text = qualifyQuery(query);
+  if (!text) {
+    return failure(422, "Several places share that name. Add the region and country.");
   }
 
-  const records = payload.filter(isRecord);
-  if (records.length === 0) {
-    return null;
-  }
+  if (text.length > 512) return failure(400, "Shorten the location name.");
 
-  return records.find((item) => hasValidPoint(item.point)) ?? records[0];
-}
+  const apiKey = process.env.GEOCACHE_API_KEY?.trim() || process.env.GEOCODE_API_KEY?.trim();
+  if (!apiKey) return failure(500, "Location search is not configured.");
 
-function normalizeGeocacheResponse(
-  payload: unknown,
-  rawQuery: string
-): NormalizedGeocacheResponse | null {
-  const candidate = selectCandidate(payload);
-  if (!candidate) {
-    return null;
-  }
-
-  const canonical = isRecord(candidate.canonical) ? candidate.canonical : {};
-  const cache = isRecord(candidate.cache) ? candidate.cache : {};
-  const pointData = hasValidPoint(candidate.point)
-    ? {
-        lat: candidate.point.lat,
-        lon: candidate.point.lon,
-      }
-    : null;
-  const bbox =
-    Array.isArray(candidate.bbox) &&
-    candidate.bbox.length === 4 &&
-    candidate.bbox.every((item) => asFiniteNumber(item) !== null)
-      ? (candidate.bbox as [number, number, number, number])
-      : undefined;
-
-  return {
-    input: {
-      raw: isRecord(candidate.input)
-        ? asString(candidate.input.raw, rawQuery)
-        : rawQuery,
-    },
-    normalizedKey: asString(candidate.normalizedKey),
-    canonical: {
-      countryIso2: asString(canonical.countryIso2),
-      countryName: asString(canonical.countryName),
-      displayName: asString(canonical.displayName),
-      admin1: asString(canonical.admin1),
-      city: asString(canonical.city),
-    },
-    granularity: asString(candidate.granularity),
-    confidence: asFiniteNumber(candidate.confidence) ?? 0,
-    flags: isRecord(candidate.flags) ? candidate.flags : {},
-    provider: asString(candidate.provider),
-    cache: {
-      hit: typeof cache.hit === "boolean" ? cache.hit : false,
-    },
-    point: pointData,
-    ...(bbox ? { bbox } : {}),
-  };
-}
-
-export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { query } = body;
-
-    if (!query || typeof query !== "string") {
-      return NextResponse.json(
-        { error: "Query parameter is required" },
-        { status: 400 }
-      );
-    }
-
-    const trimmedQuery = query.trim();
-    if (trimmedQuery.length === 0) {
-      return NextResponse.json(
-        { error: "Query cannot be empty" },
-        { status: 400 }
-      );
-    }
-
-    if (trimmedQuery.length > 512) {
-      return NextResponse.json(
-        { error: "Query exceeds maximum length of 512 characters" },
-        { status: 400 }
-      );
-    }
-
-    const apiKey = process.env.GEOCACHE_API_KEY;
-    if (!apiKey) {
-      console.error("GEOCACHE_API_KEY is not configured");
-      return NextResponse.json(
-        { error: "Server configuration error" },
-        { status: 500 }
-      );
-    }
-
     const response = await fetch("https://api.geocache.dev/v1/geocode", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-      },
-      body: JSON.stringify({ text: trimmedQuery }),
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(12000)]),
+      headers: { "Content-Type": "application/json", "x-api-key": apiKey },
+      body: JSON.stringify({ text }),
     });
 
-    if (!response.ok) {
-      const errorBody = await response.text();
-      console.error("Geocache API error response:", response.status, errorBody);
-
-      if (response.status === 401) {
-        return NextResponse.json(
-          { error: "Authentication failed" },
-          { status: 500 }
-        );
-      }
-      if (response.status === 429) {
-        return NextResponse.json(
-          { error: "Rate limit exceeded. Please try again later." },
-          { status: 429 }
-        );
-      }
-      return NextResponse.json(
-        { error: "Failed to fetch location data" },
-        { status: response.status }
+    if (response.status === 429) {
+      const retry = response.headers.get("Retry-After");
+      const seconds =
+        retry && /^\d+$/.test(retry)
+          ? Number(retry)
+          : Math.ceil((Date.parse(retry ?? "") - Date.now()) / 1000);
+      return failure(
+        429,
+        "Search limit reached. Please try again later.",
+        Number.isFinite(seconds) && seconds > 0 ? { "Retry-After": String(seconds) } : undefined
       );
     }
-
-    const data = await response.json();
-    const normalized = normalizeGeocacheResponse(data, trimmedQuery);
-
-    if (!normalized) {
-      return NextResponse.json(
-        { error: "No location data returned by provider" },
-        { status: 502 }
-      );
+    if (response.status === 400) return failure(400, "Check the location format.");
+    if (response.status === 401 || response.status === 403) {
+      return failure(500, "Location search authorization failed.");
     }
+    if (!response.ok) return failure(502, "Location service unavailable. Try again later.");
 
-    return NextResponse.json(normalized);
-  } catch (error) {
-    console.error("Geocache API error:", error);
-    return NextResponse.json(
-      { error: "An unexpected error occurred" },
-      { status: 500 }
-    );
+    const result = geocode.safeParse(await response.json().catch(() => null));
+    if (!result.success) return failure(502, "Invalid location service response.");
+    return Response.json(result.data);
+  } catch {
+    return failure(502, "Location service unavailable. Try again later.");
   }
 }
